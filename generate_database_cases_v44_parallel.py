@@ -48,6 +48,8 @@ from typing import Dict, Tuple, List, Optional
 
 import h5py
 import numpy as np
+# Numpy compatibility: np.trapz is deprecated in newer NumPy; use trapezoid when available.
+_NP_TRAPZ = getattr(np, 'trapezoid', np.trapz)
 from tqdm import tqdm
 
 from solver_adapter import solve_case_si
@@ -75,19 +77,6 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--shard_size", type=int, default=100_000)
     ap.add_argument("--start_shard", type=int, default=0)
     ap.add_argument("--nz", type=int, default=256)
-    # dataset sanity filter (reject physically failed cases)
-    ap.add_argument("--filter_invalid", type=int, default=0,
-                    help="if 1, reject cases whose deflection exceeds a limit (recommended for realistic datasets)")
-    ap.add_argument("--wmax_ratio", type=float, default=0.01,
-                    help="reject if max(|w|) > wmax_ratio * L (default 1% drift)")
-    ap.add_argument("--wmax_abs_mm", type=float, default=500.0,
-                    help="reject if max(|w|) > wmax_abs_mm (mm). Set <=0 to disable absolute cap.")
-    ap.add_argument("--dlt_ratio", type=float, default=0.01,
-                    help="reject if max(|wr-wl| at supports) > dlt_ratio * L")
-    ap.add_argument("--max_tries", type=int, default=30,
-                    help="max resampling tries per case when filter_invalid=1")
-    ap.add_argument("--EI_nom_range", type=float, nargs=2, default=[1e7, 2e9],
-                    help="nominal EI sampling range (N*m^2) before s_EI scaling")
     ap.add_argument("--Lmax_min", type=float, default=6.0)
     ap.add_argument("--Lmax_max", type=float, default=30.0)
     ap.add_argument("--max_supports", type=int, default=12)
@@ -103,10 +92,26 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--theta_schema", type=str, default="sq_scomp_sEI_beam",
                     help="closure schema: sq_scomp_sEI_beam")
     ap.add_argument("--s_q_range", type=float, nargs=2, default=[0.7, 1.3])
-    ap.add_argument("--s_comp_range", type=float, nargs=2, default=[0.7, 1.3])
-    ap.add_argument("--s_EI_range", type=float, nargs=2, default=[0.7, 1.3])
+    ap.add_argument("--s_comp_range", type=float, nargs=2, default=[0.02, 10.0])
+    ap.add_argument("--s_EI_range", type=float, nargs=2, default=[0.1, 50.0])
     ap.add_argument("--beam_p_timo", type=float, default=0.5,
                     help="if beam=mix, Bernoulli vs Timoshenko mixture probability")
+
+    # Nominal EI sampling range (before applying s_EI_range scaling).
+    ap.add_argument("--EI_nom_range", type=float, nargs=2, default=[1e7, 2e9],
+                    help="Nominal EI range [min,max] in N·m^2 (log-uniform).")
+
+    # Validity / outlier filters.
+    ap.add_argument("--filter_invalid", type=int, default=1,
+                    help="If 1, reject cases violating wmax_ratio / wmax_abs_mm (with retries).")
+    ap.add_argument("--max_tries", type=int, default=50,
+                    help="Max resampling tries per case when filter_invalid=1.")
+    ap.add_argument("--wmax_ratio", type=float, default=0.006,
+                    help="Reject if max|w| / Lmax exceeds this ratio (when filter_invalid=1).")
+    ap.add_argument("--wmax_abs_mm", type=float, default=200.0,
+                    help="Reject if max|w| exceeds this value in mm (when filter_invalid=1).")
+    ap.add_argument("--max_abs_w_mm", type=float, default=500.0,
+                    help="Hard outlier cutoff: drop any case with max|w| > this (mm), regardless of filter_invalid.")
 
     # industrial hall load parameters (nominal q0; effective q = s_q * q0)
     ap.add_argument("--wind_p_ref_range", type=float, nargs=2, default=[5e3, 2e5],
@@ -425,6 +430,7 @@ def _one_case(
     max_supports: int,
     beam: str,
     scenario: str,
+    EI_nom_range=(1e7, 2e9),
     s_q_range=(0.7, 1.3),
     s_comp_range=(0.7, 1.3),
     s_EI_range=(0.7, 1.3),
@@ -437,208 +443,161 @@ def _one_case(
     crane_n_max: int = 2,
     crane_F_range=(5e4, 5e5),
     crane_sigma_frac_range=(0.01, 0.03),
-    # sanity filtering + sampling ranges
-    EI_nom_range=(1e7, 2e9),
-    filter_invalid: int = 0,
-    wmax_ratio: float = 0.01,
-    wmax_abs_mm: float = 500.0,
-    dlt_ratio: float = 0.01,
-    max_tries: int = 30,
 ) -> Tuple[CaseConfigSI, Dict[str, np.ndarray]]:
-    """Sample one synthetic case and solve it.
+    rng = np.random.default_rng(seed)
+    L = float(rng.uniform(Lmin, Lmax))
+    x = np.linspace(0.0, 1.0, nz, dtype=np.float32)
+    z = x.astype(np.float64) * L
 
-    Notes
-    -----
-    - `wl_si/wr_si` are in meters.
-    - When `filter_invalid=1`, we reject cases that exceed drift / displacement limits
-      and resample (rejection sampling) up to `max_tries` times.
-    """
+    EI_l_nom = float(10 ** rng.uniform(math.log10(EI_nom_range[0]), math.log10(EI_nom_range[1])))
+    EI_r_nom = float(10 ** rng.uniform(math.log10(EI_nom_range[0]), math.log10(EI_nom_range[1])))
 
-    max_tries = max(1, int(max_tries))
-    for attempt in range(max_tries):
-        rng = np.random.default_rng(int(seed) + attempt * 1_000_003)
-
-        L = float(rng.uniform(Lmin, Lmax))
-        x = np.linspace(0.0, 1.0, nz, dtype=np.float32)
-        z = x.astype(np.float64) * L
-
-        EI_lo, EI_hi = float(EI_nom_range[0]), float(EI_nom_range[1])
-        EI_lo = max(EI_lo, 1e-12)
-        EI_hi = max(EI_hi, EI_lo * 1.0001)
-        EI_l_nom = float(10 ** rng.uniform(math.log10(EI_lo), math.log10(EI_hi)))
-        EI_r_nom = float(10 ** rng.uniform(math.log10(EI_lo), math.log10(EI_hi)))
-
-        theta, beam_used = _sample_closures(
-            rng,
-            s_q_range=s_q_range,
-            s_comp_range=s_comp_range,
-            s_EI_range=s_EI_range,
-            beam=beam,
-            beam_p_timo=beam_p_timo,
-        )
-        s_q, s_comp, s_EI, beam_alpha = [float(v) for v in theta]
-        EI_l = float(EI_l_nom * s_EI)
-        EI_r = float(EI_r_nom * s_EI)
-
-        # We keep the same field sampling for both scenarios to preserve the common schema.
-        gamma, E, c, K0, soil_meta = _sample_soil_profiles(rng, z, L)
-
-        if scenario == "industrial_hall":
-            ql0, qr0, surcharge, load_meta = _compute_load_profiles_industrial_hall(
-                rng, z, L,
-                wind_p_ref_range=wind_p_ref_range,
-                wind_beta_range=wind_beta_range,
-                leeward_ratio_range=leeward_ratio_range,
-                crane_prob=crane_prob,
-                crane_n_max=crane_n_max,
-                crane_F_range=crane_F_range,
-                crane_sigma_frac_range=crane_sigma_frac_range,
-            )
-        else:
-            ql0, qr0, surcharge, load_meta = _compute_load_profiles_retaining(rng, z, L, gamma, K0)
-
-        # effective loads used by solver
-        ql = (s_q * ql0).astype(np.float32)
-        qr = (s_q * qr0).astype(np.float32)
-
-        depths, comp0, smask, n_supports, _ = _sample_supports(rng, L, max_supports=max_supports)
-        comp = (s_comp * comp0).astype(np.float32)
-
-        cfg = CaseConfigSI(
-            Lmax=L,
-            EI_l=EI_l_nom,
-            EI_r=EI_r_nom,
-            n_layers=soil_meta["n_layers"],
-            layers=soil_meta["layers"],
-            n_supports=n_supports,
-            support_depths=depths[:n_supports].tolist(),
-            support_comp=comp0[:n_supports].tolist(),
-            surcharge=float(surcharge),
-            theta=theta.astype(float).tolist(),
-            beam=beam_used,
-            scenario=str(scenario),
-            load_meta=load_meta,
-        )
-
-        solver_in = {
-            "x": x,
-            "Lmax": L,
-            "EI_l": EI_l,
-            "EI_r": EI_r,
-            "q_l": ql,
-            "q_r": qr,
-            "supports_depths": depths,
-            "supports_compliance": comp,
-            "supports_mask": smask,
-            "beam": beam_used,
-        }
-        sol = solve_case_si(solver_in)
-
-        # ---- validity checks (reject "failed" structures) ----
-        if int(filter_invalid) == 1:
-            wl = np.asarray(sol["wl"], dtype=np.float64)  # m
-            wr = np.asarray(sol["wr"], dtype=np.float64)  # m
-        wl_mm = np.asarray(wl, dtype=np.float64) * 1e3
-        wr_mm = np.asarray(wr, dtype=np.float64) * 1e3
-            wmax_m = float(max(np.max(np.abs(wl)), np.max(np.abs(wr))))
-
-            if wmax_m > float(wmax_ratio) * L:
-                continue
-            if float(wmax_abs_mm) > 0.0 and (wmax_m * 1e3) > float(wmax_abs_mm):
-                continue
-
-            depths_valid = depths[smask > 0.5].astype(np.float64)
-            if depths_valid.size > 0:
-                wl_s = np.interp(depths_valid, z, wl)
-                wr_s = np.interp(depths_valid, z, wr)
-                dlt_m = wr_s - wl_s
-                if float(np.max(np.abs(dlt_m))) > float(dlt_ratio) * L:
-                    continue
-
-        # --- energy components (SI, Joules) computed from the *true* system used by the solver ---
-        Ml = np.asarray(sol["Ml"], dtype=np.float64)  # N*m
-        Mr = np.asarray(sol["Mr"], dtype=np.float64)
-        Ub_l = float(np.trapz((Ml * Ml) / (2.0 * max(EI_l, 1e-12)), z))
-        Ub_r = float(np.trapz((Mr * Mr) / (2.0 * max(EI_r, 1e-12)), z))
-
-        NsN = np.asarray(sol["Ns"], dtype=np.float64)  # N, padded
-        Usup = float(0.5 * np.sum((comp.astype(np.float64) * (NsN * NsN)) * smask.astype(np.float64)))
-        Utot = float(Ub_l + Ub_r + Usup)
-
-        for k in ["Ml", "Mr", "Vl", "Vr"]:
-            if k not in sol:
-                raise KeyError(f"Solver must return {k} (or update adapter)")
-
-        mask_l = np.ones((nz,), dtype=np.float32)
-        mask_r = np.ones((nz,), dtype=np.float32)
-
-        out = {
-            "x": x.astype(np.float32),
-            "Lmax": np.float32(L),
-            "EI_l": np.float32(EI_l_nom),
-            "EI_r": np.float32(EI_r_nom),
-
-            "gamma_si": gamma.astype(np.float32),
-            "E_si": E.astype(np.float32),
-            "c_si": c.astype(np.float32),
-            "K0": K0.astype(np.float32),
-            "q_l_si": ql0.astype(np.float32),
-            "q_r_si": qr0.astype(np.float32),
-            "comp_prof_si": _make_compliance_profile(depths, comp0, smask, z).astype(np.float32),
-
-            "depths_si": depths.astype(np.float32),
-            "comp_si": comp0.astype(np.float32),
-            "smask": smask.astype(np.float32),
-            "n_supports": np.int32(n_supports),
-
-            "wl_si": np.asarray(sol["wl"], dtype=np.float32),
-            "wr_si": np.asarray(sol["wr"], dtype=np.float32),
-            "Ml_si": np.asarray(sol["Ml"], dtype=np.float32),
-            "Mr_si": np.asarray(sol["Mr"], dtype=np.float32),
-            "Vl_si": np.asarray(sol["Vl"], dtype=np.float32),
-            "Vr_si": np.asarray(sol["Vr"], dtype=np.float32),
-            "Ns_si": np.asarray(sol["Ns"], dtype=np.float32),
-
-            "mask_l": mask_l,
-            "mask_r": mask_r,
-
-            "surcharge_si": np.float32(surcharge),
-
-            "theta": theta.astype(np.float32),
-            "beam_alpha": np.float32(beam_alpha),
-            "Ub_l_si": np.float32(Ub_l),
-            "Ub_r_si": np.float32(Ub_r),
-            "Usup_si": np.float32(Usup),
-            "Utot_si": np.float32(Utot),
-        }
-
-        out.update({
-            "gamma_ml": out["gamma_si"] * SCALES["gamma"],
-            "E_ml": out["E_si"] * SCALES["E"],
-            "c_ml": out["c_si"] * SCALES["c"],
-            "q_l_ml": out["q_l_si"] * SCALES["q"],
-            "q_r_ml": out["q_r_si"] * SCALES["q"],
-            "comp_prof_ml": out["comp_prof_si"] * SCALES["compliance"],
-
-            "wl_ml": out["wl_si"] * SCALES["w"],
-            "wr_ml": out["wr_si"] * SCALES["w"],
-            "Ml_ml": out["Ml_si"] * SCALES["M"],
-            "Mr_ml": out["Mr_si"] * SCALES["M"],
-            "Vl_ml": out["Vl_si"] * SCALES["V"],
-            "Vr_ml": out["Vr_si"] * SCALES["V"],
-            "Ns_ml": out["Ns_si"] * SCALES["N"],
-        })
-
-        for k, v in out.items():
-            if isinstance(v, np.ndarray) and not np.all(np.isfinite(v)):
-                raise ValueError(f"nonfinite in {k}")
-
-        return cfg, out
-
-    raise RuntimeError(
-        "Failed to sample a valid case after max_tries attempts. "
-        "Consider loosening limits or adjusting sampling ranges."
+    theta, beam_used = _sample_closures(
+        rng,
+        s_q_range=s_q_range,
+        s_comp_range=s_comp_range,
+        s_EI_range=s_EI_range,
+        beam=beam,
+        beam_p_timo=beam_p_timo,
     )
+    s_q, s_comp, s_EI, beam_alpha = [float(x) for x in theta]
+    EI_l = float(EI_l_nom * s_EI)
+    EI_r = float(EI_r_nom * s_EI)
+
+    # We keep the same field sampling for both scenarios to preserve the common schema.
+    gamma, E, c, K0, soil_meta = _sample_soil_profiles(rng, z, L)
+
+    if scenario == "industrial_hall":
+        ql0, qr0, surcharge, load_meta = _compute_load_profiles_industrial_hall(
+            rng, z, L,
+            wind_p_ref_range=wind_p_ref_range,
+            wind_beta_range=wind_beta_range,
+            leeward_ratio_range=leeward_ratio_range,
+            crane_prob=crane_prob,
+            crane_n_max=crane_n_max,
+            crane_F_range=crane_F_range,
+            crane_sigma_frac_range=crane_sigma_frac_range,
+        )
+    else:
+        ql0, qr0, surcharge, load_meta = _compute_load_profiles_retaining(rng, z, L, gamma, K0)
+
+    # effective loads used by solver
+    ql = (s_q * ql0).astype(np.float32)
+    qr = (s_q * qr0).astype(np.float32)
+
+    depths, comp0, smask, n_supports, _ = _sample_supports(rng, L, max_supports=max_supports)
+    comp = (s_comp * comp0).astype(np.float32)
+
+    cfg = CaseConfigSI(
+        Lmax=L,
+        EI_l=EI_l_nom,
+        EI_r=EI_r_nom,
+        n_layers=soil_meta["n_layers"],
+        layers=soil_meta["layers"],
+        n_supports=n_supports,
+        support_depths=depths[:n_supports].tolist(),
+        support_comp=comp0[:n_supports].tolist(),
+        surcharge=float(surcharge),
+        theta=theta.astype(float).tolist(),
+        beam=beam_used,
+        scenario=str(scenario),
+        load_meta=load_meta,
+    )
+
+    solver_in = {
+        "x": x,
+        "Lmax": L,
+        "EI_l": EI_l,
+        "EI_r": EI_r,
+        "q_l": ql,
+        "q_r": qr,
+        "supports_depths": depths,
+        "supports_compliance": comp,
+        "supports_mask": smask,
+        "beam": beam_used,
+    }
+    sol = solve_case_si(solver_in)
+
+    # --- energy components (SI, Joules) computed from the *true* system used by the solver ---
+    Ml = np.asarray(sol["Ml"], dtype=np.float64)  # N*m
+    Mr = np.asarray(sol["Mr"], dtype=np.float64)
+    Ub_l = float(_NP_TRAPZ((Ml * Ml) / (2.0 * max(EI_l, 1e-12)), z))
+    Ub_r = float(_NP_TRAPZ((Mr * Mr) / (2.0 * max(EI_r, 1e-12)), z))
+
+    NsN = np.asarray(sol["Ns"], dtype=np.float64)  # N, padded
+    Usup = float(0.5 * np.sum((comp.astype(np.float64) * (NsN * NsN)) * smask.astype(np.float64)))
+    Utot = float(Ub_l + Ub_r + Usup)
+
+    for k in ["Ml", "Mr", "Vl", "Vr"]:
+        if k not in sol:
+            raise KeyError(f"Solver must return {k} (or update adapter)")
+
+    mask_l = np.ones((nz,), dtype=np.float32)
+    mask_r = np.ones((nz,), dtype=np.float32)
+
+    out = {
+        "x": x.astype(np.float32),
+        "Lmax": np.float32(L),
+        "EI_l": np.float32(EI_l_nom),
+        "EI_r": np.float32(EI_r_nom),
+
+        "gamma_si": gamma.astype(np.float32),
+        "E_si": E.astype(np.float32),
+        "c_si": c.astype(np.float32),
+        "K0": K0.astype(np.float32),
+        "q_l_si": ql0.astype(np.float32),
+        "q_r_si": qr0.astype(np.float32),
+        "comp_prof_si": _make_compliance_profile(depths, comp0, smask, z).astype(np.float32),
+
+        "depths_si": depths.astype(np.float32),
+        "comp_si": comp0.astype(np.float32),
+        "smask": smask.astype(np.float32),
+        "n_supports": np.int32(n_supports),
+
+        "wl_si": np.asarray(sol["wl"], dtype=np.float32),
+        "wr_si": np.asarray(sol["wr"], dtype=np.float32),
+        "Ml_si": np.asarray(sol["Ml"], dtype=np.float32),
+        "Mr_si": np.asarray(sol["Mr"], dtype=np.float32),
+        "Vl_si": np.asarray(sol["Vl"], dtype=np.float32),
+        "Vr_si": np.asarray(sol["Vr"], dtype=np.float32),
+        "Ns_si": np.asarray(sol["Ns"], dtype=np.float32),
+
+        "mask_l": mask_l,
+        "mask_r": mask_r,
+
+        "surcharge_si": np.float32(surcharge),
+
+        "theta": theta.astype(np.float32),
+        "beam_alpha": np.float32(beam_alpha),
+        "Ub_l_si": np.float32(Ub_l),
+        "Ub_r_si": np.float32(Ub_r),
+        "Usup_si": np.float32(Usup),
+        "Utot_si": np.float32(Utot),
+    }
+
+    out.update({
+        "gamma_ml": out["gamma_si"] * SCALES["gamma"],
+        "E_ml": out["E_si"] * SCALES["E"],
+        "c_ml": out["c_si"] * SCALES["c"],
+        "q_l_ml": out["q_l_si"] * SCALES["q"],
+        "q_r_ml": out["q_r_si"] * SCALES["q"],
+        "comp_prof_ml": out["comp_prof_si"] * SCALES["compliance"],
+
+        "wl_ml": out["wl_si"] * SCALES["w"],
+        "wr_ml": out["wr_si"] * SCALES["w"],
+        "Ml_ml": out["Ml_si"] * SCALES["M"],
+        "Mr_ml": out["Mr_si"] * SCALES["M"],
+        "Vl_ml": out["Vl_si"] * SCALES["V"],
+        "Vr_ml": out["Vr_si"] * SCALES["V"],
+        "Ns_ml": out["Ns_si"] * SCALES["N"],
+    })
+
+    for k, v in out.items():
+        if isinstance(v, np.ndarray) and not np.all(np.isfinite(v)):
+            raise ValueError(f"nonfinite in {k}")
+
+    return cfg, out
+
 
 def _gen_batch(
     i0: int,
@@ -653,6 +612,12 @@ def _gen_batch(
     s_q_range=(0.7, 1.3),
     s_comp_range=(0.7, 1.3),
     s_EI_range=(0.7, 1.3),
+    EI_nom_range=(1e7, 2e9),
+    filter_invalid: int = 1,
+    max_tries: int = 50,
+    wmax_ratio: float = 0.006,
+    wmax_abs_mm: float = 200.0,
+    max_abs_w_mm: float = 500.0,
     beam_p_timo: float = 0.5,
     wind_p_ref_range=(5e3, 2e5),
     wind_beta_range=(0.0, 0.35),
@@ -661,27 +626,47 @@ def _gen_batch(
     crane_n_max: int = 2,
     crane_F_range=(5e4, 5e5),
     crane_sigma_frac_range=(0.01, 0.03),
-    filter_invalid: int = 0,
-    wmax_ratio: float = 0.01,
-    wmax_abs_mm: float = 500.0,
-    dlt_ratio: float = 0.01,
-    max_tries: int = 30,
-    EI_nom_range=(1e7, 2e9),
 ):
     """worker: generate a batch [i0, i0+n) and return stacked arrays for fast HDF5 writing."""
     cfg_list: List[Dict] = []
+    def _sample_valid_case(j: int):
+        """Resample until validity constraints are satisfied."""
+        last_err = None
+        for t in range(max(1, int(max_tries))):
+            seed = int(seed0 + j + t * 1000003)
+            try:
+                cfg, out = _one_case(
+                    seed, nz, Lmin, Lmax, max_supports, beam, scenario,
+                    EI_nom_range=EI_nom_range,
+                    s_q_range=s_q_range, s_comp_range=s_comp_range, s_EI_range=s_EI_range, beam_p_timo=beam_p_timo,
+                    wind_p_ref_range=wind_p_ref_range, wind_beta_range=wind_beta_range,
+                    leeward_ratio_range=leeward_ratio_range,
+                    crane_prob=crane_prob, crane_n_max=crane_n_max,
+                    crane_F_range=crane_F_range, crane_sigma_frac_range=crane_sigma_frac_range,
+                )
+                # hard outlier cutoff (always applied if >0)
+                if max_abs_w_mm and (float(max_abs_w_mm) > 0):
+                    wmax_mm = float(max(np.max(np.abs(out['wl_ml'])), np.max(np.abs(out['wr_ml']))))
+                    if wmax_mm > float(max_abs_w_mm):
+                        raise ValueError(f"max_abs_w_mm exceeded: {wmax_mm:.2f}mm > {max_abs_w_mm}mm")
+                if int(filter_invalid) == 1:
+                    wmax_mm = float(max(np.max(np.abs(out['wl_ml'])), np.max(np.abs(out['wr_ml']))))
+                    if wmax_abs_mm and (float(wmax_abs_mm) > 0) and (wmax_mm > float(wmax_abs_mm)):
+                        raise ValueError(f"wmax_abs_mm exceeded: {wmax_mm:.2f}mm > {wmax_abs_mm}mm")
+                    if wmax_ratio and (float(wmax_ratio) > 0):
+                        thr_mm = float(wmax_ratio) * float(cfg.Lmax) * 1e3
+                        if wmax_mm > thr_mm:
+                            raise ValueError(f"wmax_ratio exceeded: {wmax_mm:.2f}mm > {thr_mm:.2f}mm (ratio={wmax_ratio})")
+                return cfg, out
+            except Exception as e:
+                last_err = str(e)
+                continue
+        raise RuntimeError(
+            f"Failed to sample a valid case after {max_tries} tries at global i={i0 + j}. Last: {last_err}"
+        )
 
-    cfg, out0 = _one_case(
-        seed0, nz, Lmin, Lmax, max_supports, beam, scenario,
-        s_q_range=s_q_range, s_comp_range=s_comp_range, s_EI_range=s_EI_range, beam_p_timo=beam_p_timo,
-        wind_p_ref_range=wind_p_ref_range, wind_beta_range=wind_beta_range,
-        leeward_ratio_range=leeward_ratio_range,
-        crane_prob=crane_prob, crane_n_max=crane_n_max,
-        crane_F_range=crane_F_range, crane_sigma_frac_range=crane_sigma_frac_range,
-        EI_nom_range=EI_nom_range,
-        filter_invalid=filter_invalid, wmax_ratio=wmax_ratio, wmax_abs_mm=wmax_abs_mm,
-        dlt_ratio=dlt_ratio, max_tries=max_tries,
-    )
+
+    cfg, out0 = _sample_valid_case(0)
 
     def alloc_profile():
         return np.empty((n, nz), dtype=np.float32)
@@ -737,17 +722,7 @@ def _gen_batch(
     surcharge_si[0] = out0["surcharge_si"]
 
     for j in range(1, n):
-        cfg, out = _one_case(
-            seed0 + j, nz, Lmin, Lmax, max_supports, beam, scenario,
-            s_q_range=s_q_range, s_comp_range=s_comp_range, s_EI_range=s_EI_range, beam_p_timo=beam_p_timo,
-            wind_p_ref_range=wind_p_ref_range, wind_beta_range=wind_beta_range,
-            leeward_ratio_range=leeward_ratio_range,
-            crane_prob=crane_prob, crane_n_max=crane_n_max,
-            crane_F_range=crane_F_range, crane_sigma_frac_range=crane_sigma_frac_range,
-            EI_nom_range=EI_nom_range,
-            filter_invalid=filter_invalid, wmax_ratio=wmax_ratio, wmax_abs_mm=wmax_abs_mm,
-            dlt_ratio=dlt_ratio, max_tries=max_tries,
-        )
+        cfg, out = _sample_valid_case(j)
         cfg_list.append(asdict(cfg))
 
         Lmax_arr[j] = out["Lmax"]; EIl_arr[j] = out["EI_l"]; EIr_arr[j] = out["EI_r"]; nsup_arr[j] = out["n_supports"]
@@ -1052,10 +1027,9 @@ def main():
                         _gen_batch,
                         i0, n, seed0, nz, args.Lmax_min, args.Lmax_max, max_supports,
                         args.beam, args.scenario,
-                        tuple(args.s_q_range), tuple(args.s_comp_range), tuple(args.s_EI_range), float(args.beam_p_timo),
+                        tuple(args.s_q_range), tuple(args.s_comp_range), tuple(args.s_EI_range), tuple(args.EI_nom_range), int(args.filter_invalid), int(args.max_tries), float(args.wmax_ratio), float(args.wmax_abs_mm), float(args.max_abs_w_mm), float(args.beam_p_timo),
                         tuple(args.wind_p_ref_range), tuple(args.wind_beta_range), tuple(args.leeward_ratio_range),
                         float(args.crane_prob), int(args.crane_n_max), tuple(args.crane_F_range), tuple(args.crane_sigma_frac_range),
-                        int(args.filter_invalid), float(args.wmax_ratio), float(args.wmax_abs_mm), float(args.dlt_ratio), int(args.max_tries), tuple(args.EI_nom_range),
                     )
                     future_to_i0[fut] = i0
 

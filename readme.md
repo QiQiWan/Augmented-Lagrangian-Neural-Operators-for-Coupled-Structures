@@ -1,414 +1,111 @@
-This repository contains the open-source code accompanying our paper on **Neural Operators for deformation-controlled retaining systems and foundation pit / industrial plant applications**.
-It includes: (i) data preprocessing and split generation, (ii) training of the v44 weak-form CNO model, (iii) evaluation and report generation, and (iv) post-hoc analyses (physics consistency, single-factor sensitivity, connector-head saliency).
+# Augmented-Lagrangian Neural Operators for Coupled Structures
 
-> **Important**: This repo does **NOT** provide proprietary datasets or trained model checkpoints.
-> You can still run the full pipeline once you prepare data in the expected format.
+This repository contains the reference implementation for our paper on **constrained neural operator learning for coupled structural systems** with **deployment-time closure calibration**.
 
----
+We study systems that can be abstracted as **components + interface (equality) constraints + low-dimensional closures** (e.g., braced retaining walls and industrial hall frames under uncertain loads).  
+Our final training/inference pipeline enforces **compatibility by construction** via **force recovery** (derive connector forces from predicted relative displacements), optionally combined with weak-/energy-aligned regularization, and supports **test-time calibration** of the closure vector from sparse measurements.
 
-## Contents
+## Download
 
-* [Directory structure](#directory-structure)
-* [Environment setup](#environment-setup)
-* [Quick start](#quick-start)
-* [Data preparation (required)](#data-preparation-required)
-* [Training](#training)
-* [Evaluation](#evaluation)
-* [Post-hoc analyses and report bundle](#post-hoc-analyses-and-report-bundle)
-* [Script reference](#script-reference)
-* [Reproducibility tips](#reproducibility-tips)
-* [FAQ](#faq)
-* [Citation](#citation)
-
----
-
-## Directory structure
-
-A typical layout after running the pipeline:
-
-```
-.
-├── train_cno_v44_weakform.py
-├── eval_cno_v44_weakform.py
-├── physics_consistency_v44.py
-├── sensitivity_1factor_v44.py
-├── run_all_analysis_v44.py
-├── run_all_v44_reports.py
-├── run_all_v44_reports.sh
-├── make_split_v44.py
-├── generate_database_cases_v44_parallel.py
-├── calibrate_theta_v44_weakform.py
-├── field_calibrate_batch_weakform.py
-├── field_model_builder_template.py
-├── EnergyMethodSolver.py
-├── solver_adapter.py
-├── FoundationPit.py
-├── imgs/                         # figures copied for paper (optional)
-├── runs/                         # training outputs (created by training)
-│   ├── retaining_v44_fast/
-│   │   ├── best.pt
-│   │   ├── last.pt
-│   │   ├── norm.json
-│   │   └── best_eval.json
-│   └── industrial_v44_fast/
-└── analysis_bundle/              # centralized analysis outputs (created by report scripts)
-    └── v44_all_<timestamp>/
-        ├── summary/
-        │   ├── physics_summary.csv
-        │   ├── sensitivity_summary.csv
-        │   └── saliency_summary.csv
-        └── by_run/
-            └── retaining_v44_fast/
-                ├── physics_consistency_test.json
-                ├── physics_consistency_test.pdf
-                ├── sensitivity_EI_test.csv
-                ├── sensitivity_EI_test.pdf
-                ├── connector_saliency_test.json
-                ├── connector_saliency_test.npz
-                └── connector_saliency_test.pdf
+```bash
+git clone https://github.com/QiQiWan/Augmented-Lagrangian-Neural-Operators-for-Coupled-Structures.git
+cd Augmented-Lagrangian-Neural-Operators-for-Coupled-Structures
 ```
 
----
+## Repository layout (key scripts)
 
-## Environment setup
+- `generate_database_cases_v44_parallel.py` — synthetic data generator (Retaining / Industrial Hall scenarios)
+- `make_split_v44.py` — builds train/val/test(+OOD) splits from generated shards
+- `train_cno_v44_weakform.py` — training entrypoint (supervision + optional weak/energy regularization)
+- `eval_cno_v44_weakform.py` — evaluation on in-domain / OOD / cross-domain splits
+- `calibrate_theta_v44_weakform.py` — per-instance test-time closure calibration on synthetic cases
+- `field_calibrate_batch_weakform.py` — deployment-style calibration on digitized field/literature cases (Excel input)
+- `physics_consistency_v44.py` / `sensitivity_1factor_v44.py` / `FoundationPit.py` — sanity checks & diagnostics
+- `run_all_analysis_v44.py` + `run_all_v44_reports.py` / `run_all_v44_reports.sh` — end-to-end analysis + figure/table export
+- `run_retaining_ablation_report.sh` — reproduces Domain-A ablation summary & plots
+- `run_field_calib_examples_weakform.sh` — example runs for field calibration pipeline
 
-### 1) Create conda env
+> Notes  
+> - “Support/connector forces” **are not directly predicted** in the convergent setting; they are **recovered** from predicted relative displacement and compliance.  
+> - Field calibration data in this repo are **digitized from published papers** (no private/raw monitoring data is included).
 
+## Environment
+
+Recommended: **Python 3.10+** with PyTorch.
+
+Example (conda):
 ```bash
 conda create -n cno_v44 python=3.10 -y
 conda activate cno_v44
+pip install -r requirements.txt
 ```
 
-### 2) Install dependencies
+If you do not have `requirements.txt` yet, minimally install:
+```bash
+pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+pip install numpy scipy pandas h5py matplotlib tqdm openpyxl
+```
 
-Recommended (edit as needed):
+## Quickstart: Synthetic benchmark (Retaining / Industrial Hall)
+
+### 1) Generate synthetic datasets
+
+**Domain A (Retaining)**
+```bash
+python generate_database_cases_v44_parallel.py   --scenario retaining   --out_dir data_retaining   --prefix db_cno_v44   --n_cases 2000000   --shard_size 100000   --workers 64   --beam mix   --EI_nom_range 1e8 5e10   --wmax_ratio 0.006   --wmax_abs_mm 200   --filter_invalid 1   --max_tries 50   --compression gzip --gzip_level 1   --s_EI_range 0.1 50   --s_comp_range 0.02 10   --max_abs_w_mm 500
+```
+
+**Domain B (Industrial Hall)**
+```bash
+python generate_database_cases_v44_parallel.py   --scenario industrial_hall   --out_dir data_industrial   --prefix db_cno_v44   --n_cases 2000000   --shard_size 100000   --workers 64   --beam mix   --EI_nom_range 1e8 5e10   --wind_p_ref_range 300 3000   --wmax_ratio 0.006   --wmax_abs_mm 200   --filter_invalid 1   --max_tries 50   --compression gzip --gzip_level 1   --s_EI_range 0.1 50   --s_comp_range 0.02 10   --max_abs_w_mm 500
+```
+
+### 2) Create splits
+```bash
+python make_split_v44.py   --data_dir data_retaining   --out_npz splits/split_retaining_v44.npz   --ood_frac 0.10   --theta_extreme 0.85 1.15   --ood_n_supports_hi 10   --ood_L_qhi 0.90   --seed 123
+```
+
+### 3) Train
+```bash
+python train_cno_v44_weakform.py   --data_glob "data_retaining/*.h5"   --split_npz "splits/split_retaining_v44.npz"   --save_dir "runs/retaining_v44_weakform"   --epochs 30   --batch_size 64   --num_workers 8   --weak_w 0.10   --sup_delta_w 1.00   --use_energy 0   --lr 2e-4 --wd 1e-4   --device cuda --amp bf16
+```
+
+### 4) Evaluate
+```bash
+python eval_cno_v44_weakform.py   --data_glob "data_retaining/*.h5"   --split_npz "splits/split_retaining_v44.npz"   --run "runs/retaining_v44_weakform"   --split test   --device cuda --batch_size 128 --num_workers 4
+```
+
+## Field / literature deployment-time calibration
+
+Field calibration uses a unified Excel table (one row per stage/case) where measurements are digitized from publications.
 
 ```bash
-pip install -U pip
-pip install numpy scipy pandas matplotlib tqdm pyyaml
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+python field_calibrate_batch_weakform.py   --ckpt runs/retaining_v44_weakform/best.pt   --xlsx calibration/all_cases.xlsx   --out_dir out_field_calib   --min_amp_mm 8   --ratio_thr 0.2   --min_valid_pts 6   --nan_frac_max 0.6   --n_init 2000   --n_refine 200   --make_plots 1   --plots_topk 12   --plots_format pdf
 ```
 
-If your scripts use additional packages (e.g., `einops`, `wandb`, `tensorboard`), install them:
+Outputs include:
+- per-case calibration summaries (`*.csv`, `*.xlsx`)
+- QC flags + reasons for excluded/suspicious stages
+- publication-ready plots under `out_field_calib/plots/`
 
-```bash
-pip install einops wandb tensorboard
-```
+## Reproducing paper figures/tables
 
----
-
-## Quick start
-
-Once you have prepared data (see below), the minimal pipeline is:
-
-```bash
-# 1) build split files
-python make_split_v44.py --data_root data/v44 --out_root data/v44/splits
-
-# 2) train a model
-python train_cno_v44_weakform.py \
-  --data_root data/v44 \
-  --split_path data/v44/splits/split_v44.json \
-  --run_name retaining_v44_fast \
-  --out_dir runs/retaining_v44_fast
-
-# 3) evaluate and produce per-run metrics/figures
-python eval_cno_v44_weakform.py \
-  --run_dir runs/retaining_v44_fast \
-  --split test
-
-# 4) run all post-hoc analyses + centralized report bundle
-python run_all_analysis_v44.py --runs_root runs --out_root analysis_bundle
-python run_all_v44_reports.py --analysis_root analysis_bundle
-```
-
----
-
-## Data preparation (required)
-
-This repo expects a **unified table format** (referred to in the paper as `EvalAll`) where each row corresponds to one stage/case, including:
-
-* geometry scalars
-* soil profile descriptors (layer-wise padded)
-* support/connector layout (padded)
-* displacement profile `w(z)` on a fixed grid (e.g., `n_z=256`)
-* optional connector forces `N_s`
-
-Because we do not ship data, you must implement a loader that maps your dataset into the required tensors.
-
-### Expected data root layout (example)
-
-```
-data/v44/
-├── evalall_train.npz
-├── evalall_val.npz
-├── evalall_test.npz
-└── meta.json
-```
-
-If your project uses `.pt` / `.pkl` / `.h5`, adapt the dataset loader accordingly.
-
-> Tip: Search in code for `EvalAll`, `n_z=256`, `S_max`, `n_layer_max`, `norm.json` to locate the expected fields.
-
----
-
-## Training
-
-### Train a retaining model
-
-```bash
-python train_cno_v44_weakform.py \
-  --data_root data/v44 \
-  --split_path data/v44/splits/split_v44.json \
-  --run_name retaining_v44_fast \
-  --out_dir runs/retaining_v44_fast \
-  --epochs 500 \
-  --batch_size 256 \
-  --lr 1e-3 \
-  --num_workers 8 \
-  --device cuda
-```
-
-### Train an industrial model
-
-```bash
-python train_cno_v44_weakform.py \
-  --data_root data/v44 \
-  --split_path data/v44/splits/split_v44.json \
-  --run_name industrial_v44_fast \
-  --out_dir runs/industrial_v44_fast \
-  --epochs 500 \
-  --batch_size 256 \
-  --lr 1e-3 \
-  --num_workers 8 \
-  --device cuda
-```
-
-Training outputs (under `runs/<run_name>/`):
-
-* `best.pt`, `last.pt`: checkpoints
-* `norm.json`: normalization statistics
-* `best_eval.json`: best validation metrics (if enabled)
-* logs (tensorboard/wandb if enabled)
-
----
-
-## Evaluation
-
-Evaluate a trained run:
-
-```bash
-python eval_cno_v44_weakform.py \
-  --run_dir runs/retaining_v44_fast \
-  --split test \
-  --save_per_sample 1
-```
-
-Typical outputs:
-
-* aggregate metrics saved to `runs/<run>/best_eval.json` (or a new eval JSON)
-* optional per-sample CSV (e.g., errors, CDF figures) depending on flags
-
----
-
-## Post-hoc analyses and report bundle
-
-We provide three analyses that do **not** require ground-truth physics fields beyond what your dataset already contains.
-
-### 1) Physics consistency check
-
-```bash
-python physics_consistency_v44.py \
-  --run_dir runs/retaining_v44_fast \
-  --split test \
-  --out_dir analysis_bundle/v44_all/by_run/retaining_v44_fast
-```
-
-Outputs per run (example):
-
-* `physics_consistency_test.json`
-* `physics_consistency_test.pdf`
-
-### 2) Single-factor sensitivity (EI scaling by default)
-
-```bash
-python sensitivity_1factor_v44.py \
-  --run_dir runs/retaining_v44_fast \
-  --split test \
-  --factor EI \
-  --scales 0.5 1 2 4 \
-  --out_dir analysis_bundle/v44_all/by_run/retaining_v44_fast
-```
-
-Outputs per run:
-
-* `sensitivity_EI_test.csv`
-* `sensitivity_EI_test.pdf`
-
-### 3) Connector-head saliency
-
-```bash
-python run_all_analysis_v44.py \
-  --runs_root runs \
-  --out_root analysis_bundle \
-  --tasks saliency
-```
-
-Or single run:
-
-```bash
-python run_all_analysis_v44.py \
-  --runs_root runs \
-  --out_root analysis_bundle \
-  --include runs/retaining_v44_fast \
-  --tasks saliency
-```
-
-Outputs per run:
-
-* `connector_saliency_test.json`
-* `connector_saliency_test.npz` (raw saliency array)
-* `connector_saliency_test.pdf`
-
-### Centralized summary tables
-
-After per-run analyses exist, generate summary CSVs:
-
-```bash
-python run_all_v44_reports.py \
-  --analysis_root analysis_bundle/v44_all \
-  --out_dir analysis_bundle/v44_all/summary
-```
-
-Outputs:
-
-* `physics_summary.csv`
-* `sensitivity_summary.csv`
-* `saliency_summary.csv`
-
-### One-click pipeline
-
+Use the provided driver scripts to regenerate summary tables and plots:
 ```bash
 bash run_all_v44_reports.sh
 ```
 
-This script typically:
-
-1. enumerates `runs/` and filters run names
-2. runs all analyses
-3. writes everything into one bundle folder under `analysis_bundle/`
-
----
-
-## Script reference
-
-### Core training / evaluation
-
-* `train_cno_v44_weakform.py`
-  Train CNO v44 with weak-form / energy-based regularization.
-
-* `eval_cno_v44_weakform.py`
-  Load a run folder (`best.pt` + `norm.json`) and evaluate on a split.
-
-### Physics / solver code
-
-* `EnergyMethodSolver.py`
-  Energy minimization solver used for synthetic generation or consistency checks.
-
-* `solver_adapter.py`
-  Bridges model predictions ↔ solver/physics utilities.
-
-* `FoundationPit.py`
-  Domain-specific geometry/support representation for retaining/foundation pit systems.
-
-### Reports / analyses
-
-* `physics_consistency_v44.py`
-  Moment–curvature, shear–moment, and brace compatibility diagnostics.
-
-* `sensitivity_1factor_v44.py`
-  One-factor scaling and response curve export.
-
-* `run_all_analysis_v44.py`
-  Batch runner that loops through `runs/` and performs selected tasks.
-
-* `run_all_v44_reports.py`
-  Aggregates per-run outputs into summary CSVs.
-
-* `run_all_v44_reports.sh`
-  Convenience wrapper for one-click execution.
-
-### Utilities
-
-* `make_split_v44.py`
-  Build train/val/test split files.
-
-* `generate_database_cases_v44_parallel.py`
-  (Optional) synthetic case generation in parallel (requires solver + parameter ranges).
-
-### Calibration (optional)
-
-* `calibrate_theta_v44_weakform.py`
-  Calibrate physical latent parameters (if your paper includes parameter inference).
-
-* `field_calibrate_batch_weakform.py`
-  Batch calibration over field cases.
-
-* `field_model_builder_template.py`
-  Template for building models on field data.
-
----
-
-## Reproducibility tips
-
-* Set random seeds in training and evaluation.
-* Log commit hash and environment (`pip freeze`) into `runs/<run>/meta.json`.
-* Use deterministic flags if necessary (`torch.backends.cudnn.deterministic=True`).
-
----
-
-## FAQ
-
-### Q1: I get `RuntimeError: main thread is not in main loop` (tkinter)
-
-Use a non-interactive matplotlib backend:
-
+or (Python):
 ```bash
-export MPLBACKEND=Agg
+python run_all_analysis_v44.py
+python run_all_v44_reports.py
 ```
 
-Or inside scripts before importing `matplotlib.pyplot`:
+## Citation
 
-```python
-import matplotlib
-matplotlib.use("Agg")
-```
-
-Also set `num_workers=0` if a dataloader worker triggers GUI-related cleanup.
-
-### Q2: Where do I put my data?
-
-Put it under `data/v44/` (or any path), then pass `--data_root` accordingly.
-You may need to adapt the dataset loader to match your file format.
-
-### Q3: Why no dataset / checkpoints?
-
-The dataset is proprietary / contains sensitive monitoring records. This repo releases the complete training and evaluation pipeline so results can be reproduced on compatible datasets.
+If you use this code, please cite the paper (BibTeX to be added after publication).  
+If you want to cite the repository itself, consider creating a DOI (e.g., Zenodo) and citing that DOI in the camera-ready.
 
 ---
 
-<!-- ## Citation
-
-If you use this code, please cite our paper:
-
-```bibtex
-@article{your_paper_key,
-  title   = {<Paper Title>},
-  author  = {<Authors>},
-  journal = {<Venue>},
-  year    = {<Year>}
-}
-```
-
----
--->
+**Contact / Issues**: please open a GitHub issue with the minimal command + logs to reproduce your problem.
